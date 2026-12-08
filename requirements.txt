@@ -9,3 +9,4 @@ numpy
 scipy
 requests
 deep-translator
+psutil
