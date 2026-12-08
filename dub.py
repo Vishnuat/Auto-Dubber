@@ -4,7 +4,9 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 import psutil
+import requests
 
 from audio_probe import probe_audio
 from config import (
@@ -40,6 +42,37 @@ def _fmt_mb(bytes_val: float) -> str:
     if mb >= 1024:
         return f"{mb / 1024:.2f} GB ({mb:.0f} MB)"
     return f"{mb:.1f} MB"
+
+
+def _download_from_link(url: str, dest_dir: Path, max_retries: int = 3, base_delay: float = 3.0) -> Path:
+    """Download media from a direct URL with delayed retries."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    parsed = urlparse(url)
+    raw_name = Path(parsed.path).name or "input_audio"
+    if "." not in raw_name:
+        raw_name = f"{raw_name}.mp3"
+    out_path = dest_dir / raw_name
+
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            with requests.get(url, stream=True, timeout=300) as r:
+                r.raise_for_status()
+                with open(out_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            if out_path.exists() and out_path.stat().st_size > 0:
+                return out_path
+            raise RuntimeError("Downloaded file is empty.")
+        except Exception as exc:
+            last_err = exc
+            if attempt < max_retries:
+                wait_sec = base_delay * attempt
+                print(f"  [Downloader] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({exc})")
+                time.sleep(wait_sec)
+
+    raise RuntimeError(f"Failed to download '{url}' after {max_retries} attempts: {last_err}")
 
 
 class StageProfiler:
@@ -186,9 +219,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Dynamic voice-cloning dubbing CLI with background ambience preservation."
     )
-    parser.add_argument("bot_token", help="Telegram Bot API token")
-    parser.add_argument("user_id", help="Authorized Telegram user ID")
-    parser.add_argument("lang_id", nargs="?", default=None, help="Language option number from config")
+    parser.add_argument("arg1", help="Audio link/path (new syntax) OR Telegram Bot API token (legacy syntax)")
+    parser.add_argument("arg2", help="Telegram Bot API token (new syntax) OR Authorized Telegram user ID")
+    parser.add_argument("arg3", nargs="?", default=None, help="Authorized Telegram user ID (new syntax) OR Lang ID")
+    parser.add_argument("arg4", nargs="?", default=None, help="Optional Lang ID")
     parser.add_argument(
         "-s",
         "--silent",
@@ -198,11 +232,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _resolve_cli_inputs(args: argparse.Namespace) -> tuple[str | None, str, str, str | None]:
+    """Support both `dub.py <audio_link> <BOT_TOKEN> <USER_ID> [LANG_ID]`
+    and `dub.py <BOT_TOKEN> <USER_ID> [LANG_ID]`.
+    """
+    a1 = args.arg1.strip()
+    is_link_or_file = a1.startswith(("http://", "https://")) or Path(a1).exists()
+
+    if is_link_or_file:
+        audio_source = a1
+        bot_token = args.arg2.strip()
+        if not args.arg3:
+            raise ValueError("Missing <USER_ID>. Usage: python dub.py <audio_link> <BOT_TOKEN> <USER_ID> [LANG_ID] [-s]")
+        user_id = args.arg3.strip()
+        lang_id = args.arg4.strip() if args.arg4 else None
+        return audio_source, bot_token, user_id, lang_id
+
+    # Legacy fallback: <BOT_TOKEN> <USER_ID> [LANG_ID]
+    return None, a1, args.arg2.strip(), args.arg3.strip() if args.arg3 else None
+
+
 def main() -> None:
     args = parse_args()
+    audio_source, bot_token, user_id, lang_id = _resolve_cli_inputs(args)
     silent = bool(args.silent)
 
-    lang_cfg = _prompt_language(args.lang_id, silent)
+    lang_cfg = _prompt_language(lang_id, silent)
     voice_cfg = _prompt_voice_mode(silent)
     quality_cfg = _prompt_quality_mode(silent)
 
@@ -212,15 +267,26 @@ def main() -> None:
     REF_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
     TTS_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
-    tg = TelegramBotClient(bot_token=args.bot_token, user_id=args.user_id)
-    print(f"\nWaiting for input audio/video on Telegram for user {args.user_id}...")
-    tg.send_status(f"Ready for dubbing -> {lang_cfg['name']}. Send an audio or video file.")
-
-    input_file = tg.wait_for_user_media(WORK_DIR / "input")
-    print(f"Received file: {input_file.name}")
-    tg.send_status(f"Received '{input_file.name}'. Starting dubbing pipeline...")
-
+    tg = TelegramBotClient(bot_token=bot_token, user_id=user_id)
     profiler = StageProfiler()
+
+    if audio_source:
+        print(f"\nDownloading audio from link: {audio_source}")
+        tg.send_status(f"Downloading audio for dubbing -> {lang_cfg['name']}...")
+        if audio_source.startswith(("http://", "https://")):
+            input_file = profiler.run_stage("0. Download Audio Link", _download_from_link, audio_source, WORK_DIR / "input")
+        else:
+            src_local = Path(audio_source)
+            input_file = WORK_DIR / "input" / src_local.name
+            input_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_local, input_file)
+    else:
+        print(f"\nWaiting for input audio/video on Telegram for user {user_id}...")
+        tg.send_status(f"Ready for dubbing -> {lang_cfg['name']}. Send an audio or video file.")
+        input_file = tg.wait_for_user_media(WORK_DIR / "input")
+
+    print(f"Input ready: {input_file.name}")
+    tg.send_status(f"Starting dubbing pipeline for '{input_file.name}'...")
 
     probe_info = profiler.run_stage("1. Audio Probe", probe_audio, input_file)
     stems = profiler.run_stage("2. Vocal Separation (Demucs)", separate_vocals, input_file, WORK_DIR / "stems")
