@@ -1,9 +1,10 @@
 from pathlib import Path
+import time
 import requests
 
 
 class TelegramBotClient:
-    """Lightweight Telegram Bot API helper to fetch user media and send dubbed audio."""
+    """Telegram Bot API helper with delayed retry and document-based file uploads."""
 
     def __init__(self, bot_token: str, user_id: int | str):
         self.bot_token = bot_token.strip()
@@ -11,21 +12,74 @@ class TelegramBotClient:
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
         self.file_url = f"https://api.telegram.org/file/bot{self.bot_token}"
 
-    def _api_call(self, method: str, params: dict | None = None, files: dict | None = None) -> dict:
+    def _api_call(
+        self,
+        method: str,
+        params: dict | None = None,
+        file_path: Path | None = None,
+        file_field: str = "document",
+        max_retries: int = 3,
+        base_delay: float = 4.0,
+    ) -> dict:
         url = f"{self.base_url}/{method}"
-        resp = requests.post(url, data=params or {}, files=files, timeout=120)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("ok"):
-            raise RuntimeError(f"Telegram API error on {method}: {data}")
-        return data["result"]
+        last_err = None
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                if file_path is not None:
+                    with open(file_path, "rb") as f:
+                        files = {file_field: (file_path.name, f)}
+                        resp = requests.post(url, data=params or {}, files=files, timeout=300)
+                else:
+                    resp = requests.post(url, data=params or {}, timeout=120)
+
+                resp.raise_for_status()
+                data = resp.json()
+                if not data.get("ok"):
+                    raise RuntimeError(f"Telegram API error on {method}: {data}")
+                return data["result"]
+            except Exception as exc:
+                last_err = exc
+                if attempt < max_retries:
+                    wait_sec = base_delay * attempt
+                    print(f"  [Telegram:{method}] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({exc})")
+                    time.sleep(wait_sec)
+
+        raise RuntimeError(f"Telegram API '{method}' failed after {max_retries} attempts: {last_err}")
+
+    def _download_file_with_retry(
+        self,
+        remote_path: str,
+        local_path: Path,
+        max_retries: int = 3,
+        base_delay: float = 4.0,
+    ) -> None:
+        url = f"{self.file_url}/{remote_path}"
+        last_err = None
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                with requests.get(url, stream=True, timeout=300) as r:
+                    r.raise_for_status()
+                    with open(local_path, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                f.write(chunk)
+                return
+            except Exception as exc:
+                last_err = exc
+                if attempt < max_retries:
+                    wait_sec = base_delay * attempt
+                    print(f"  [Telegram:Download] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({exc})")
+                    time.sleep(wait_sec)
+
+        raise RuntimeError(f"File download failed after {max_retries} attempts: {last_err}")
 
     def wait_for_user_media(self, download_dir: str | Path, poll_interval: int = 3) -> Path:
-        """Poll updates until the target user sends an audio, voice, document, or video file."""
+        """Poll updates until the authorized user sends an audio, voice, document, or video file."""
         out_dir = Path(download_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Drain existing updates first so old messages do not trigger immediately
         offset = None
         initial = self._api_call("getUpdates", {"timeout": 1})
         if initial:
@@ -74,15 +128,9 @@ class TelegramBotClient:
                         filename = f"{filename}{Path(remote_path).suffix}"
 
                     local_path = out_dir / filename
-                    with requests.get(f"{self.file_url}/{remote_path}", stream=True, timeout=300) as r:
-                        r.raise_for_status()
-                        with open(local_path, "wb") as f:
-                            for chunk in r.iter_content(chunk_size=65536):
-                                if chunk:
-                                    f.write(chunk)
+                    self._download_file_with_retry(remote_path, local_path)
                     return local_path
 
-            import time
             time.sleep(poll_interval)
 
     def send_status(self, text: str) -> None:
@@ -91,14 +139,17 @@ class TelegramBotClient:
         except Exception:
             pass
 
-    def send_dubbed_audio(self, file_path: str | Path, caption: str = "") -> None:
+    def send_document_file(self, file_path: str | Path, caption: str = "") -> None:
+        """Send final output as a Telegram document so original file format & quality remain intact."""
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"Output file not found: {path}")
 
-        with open(path, "rb") as f:
-            self._api_call(
-                "sendAudio",
-                params={"chat_id": self.user_id, "caption": caption[:1024]},
-                files={"audio": (path.name, f)},
-            )
+        self._api_call(
+            "sendDocument",
+            params={"chat_id": self.user_id, "caption": caption[:1024]},
+            file_path=path,
+            file_field="document",
+            max_retries=4,
+            base_delay=5.0,
+        )
