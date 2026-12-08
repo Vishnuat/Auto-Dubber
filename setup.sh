@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 set -e
 
-echo "Updating system packages and installing ffmpeg..."
+echo "Checking system dependencies..."
+
 if command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get update -y
-    sudo apt-get install -y ffmpeg libsndfile1
+    if [ "$(id -u)" -eq 0 ]; then
+        apt-get update -y
+        apt-get install -y python3 python3-venv python3-pip ffmpeg libsndfile1
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo apt-get update -y
+        sudo apt-get install -y python3 python3-venv python3-pip ffmpeg libsndfile1
+    else
+        echo "Warning: Neither root nor sudo is available. Ensure ffmpeg and libsndfile1 are installed."
+    fi
 fi
 
-if [ ! -d ".venv" ]; then
-    echo "Creating virtual environment (.venv)..."
-    python3 -m venv .venv
-fi
-
+echo "Setting up virtual environment (.venv)..."
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-pip install six
+
+echo "Upgrading pip and installing Python dependencies..."
+pip install --upgrade pip
 pip install -r requirements.txt
 
-echo "Setup completed successfully!"
+echo "Setup complete! Activate with: source .venv/bin/activate"
