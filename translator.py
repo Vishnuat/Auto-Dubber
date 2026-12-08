@@ -1,4 +1,5 @@
 import re
+import time
 from deep_translator import GoogleTranslator
 
 
@@ -16,8 +17,30 @@ def _preserve_ending_punctuation(source_text: str, translated_text: str) -> str:
     return cleaned
 
 
+def _translate_with_retry(
+    translator: GoogleTranslator,
+    text: str,
+    max_retries: int = 3,
+    base_delay: float = 3.0,
+) -> str:
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            result = translator.translate(text)
+            if result and result.strip():
+                return result
+            raise RuntimeError("Empty translation response")
+        except Exception as exc:
+            last_err = exc
+            if attempt < max_retries:
+                wait_sec = base_delay * attempt
+                print(f"  [Translator] Retry {attempt}/{max_retries - 1} after {wait_sec:.1f}s due to: {exc}")
+                time.sleep(wait_sec)
+    raise RuntimeError(f"Translation failed after {max_retries} attempts: {last_err}")
+
+
 def translate_segments(segments: list[dict], target_lang_code: str) -> list[dict]:
-    """Translate transcribed segments while preserving punctuation and natural flow."""
+    """Translate transcribed segments with delayed retry and punctuation preservation."""
     if target_lang_code == "auto":
         for seg in segments:
             seg["translated_text"] = seg["text"]
@@ -32,9 +55,10 @@ def translate_segments(segments: list[dict], target_lang_code: str) -> list[dict
             continue
 
         try:
-            translated = translator.translate(src_text)
-            seg["translated_text"] = _preserve_ending_punctuation(src_text, translated or src_text)
-        except Exception:
+            translated = _translate_with_retry(translator, src_text, max_retries=3, base_delay=3.0)
+            seg["translated_text"] = _preserve_ending_punctuation(src_text, translated)
+        except Exception as exc:
+            print(f"  [Translator] Fallback to source text on segment {seg.get('id')}: {exc}")
             seg["translated_text"] = src_text
 
     return segments
