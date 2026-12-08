@@ -1,0 +1,11 @@
+six
+coqui-tts[codec]
+edge-tts
+faster-whisper
+demucs
+librosa
+soundfile
+numpy
+scipy
+requests
+deep-translator
