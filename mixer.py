@@ -88,7 +88,10 @@ def mix_dubbed_audio(
     filter_parts.append(
         "[bgm_raw][voices]sidechaincompress=threshold=0.04:ratio=4:attack=20:release=250:level_sc=1[bgm_ducked]"
     )
-    filter_parts.append("[bgm_ducked][voices]amix=inputs=2:normalize=0:dropout_transition=0[final_mix]")
+    # Keep the output aligned to the original background track, even if a delayed voice is longer.
+    filter_parts.append(
+        "[bgm_ducked][voices]amix=inputs=2:duration=first:normalize=0:dropout_transition=0[final_mix]"
+    )
 
     full_filter = ";".join(filter_parts)
     cmd.extend(

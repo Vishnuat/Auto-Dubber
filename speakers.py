@@ -31,6 +31,8 @@ def assign_speakers_and_refs(
     ref_dir.mkdir(parents=True, exist_ok=True)
 
     y_full, sr = librosa.load(str(vocals_path), sr=22050, mono=True)
+    if len(y_full) == 0:
+        raise ValueError("Vocals audio is empty; cannot create speaker reference clips.")
     total_dur = len(y_full) / sr
 
     clusters: list[dict] = []
@@ -113,5 +115,10 @@ def assign_speakers_and_refs(
             sample = sample[:max_samples]
         sf.write(str(out_path), sample, sr)
         ref_map[label] = str(out_path)
+
+    fallback_speaker = clusters[0]["label"]
+    for seg in segments:
+        if seg.get("speaker") not in ref_map:
+            seg["speaker"] = fallback_speaker
 
     return segments, ref_map

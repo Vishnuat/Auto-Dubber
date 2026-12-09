@@ -12,9 +12,8 @@ KEY FEATURES
   sounds (wind, forest, footsteps, BGM) remain intact with gentle sidechain
   ducking during dialogue.
 - Character Voice Cloning: Automatically groups speakers (M_n / F_n) from
-  clean isolated vocals, saves clean reference clips under work_dir/ref_clips/,
-  and clones voices with dynamic pacing, subtle pitch variation, and smooth
-  edge fades.
+  clean isolated vocals, saves reference clips in a per-run work_dir folder,
+  and uses configured Edge-TTS voices when XTTS is unavailable or unsupported.
 - Dynamic Audio Spec Matching: Inspects input audio via ffprobe to match
   format, bitrate, sample rate, and channels (or export in Medium / High
   quality presets).
@@ -24,8 +23,11 @@ KEY FEATURES
 - Time, Peak RAM & Free RAM Report: Tracks elapsed time, peak RSS RAM
   (including child processes), and available system RAM for every pipeline
   stage, then sends a summary report after delivery.
+- Translation Request Pacing: Sends each dialogue as its own Google Translate
+  request, with a 1.2-second default gap (and a 0.25-second minimum) between
+  request starts; retries are paced too, with backoff for transient errors.
 - Delayed Retries: Automatically waits and retries transient network or API
-  errors during translation and Telegram transfers.
+  errors during Telegram transfers.
 - Silent & Interactive Modes: Supports both guided interactive prompts and
   non-interactive silent execution (-s).
 
@@ -41,21 +43,35 @@ translator.py     Translation with punctuation preservation and delayed retry
 tts_engine.py     Character voice cloning and dynamic audio polishing
 mixer.py          Ambience preservation, sidechain ducking, and output encoding
 tg_client.py      Telegram Bot API client with delayed retries & sendDocument
+file_safety.py    Input size, free-disk reserve, safe filenames, and atomic downloads
+tests/            No-network unit tests for safety and pipeline logic
 requirements.txt  Python dependencies
 setup.sh          System package and virtual environment setup script
-README.txt        Project documentation
+README.md         Project documentation
 
 INSTALLATION
 ------------
-1. Run the setup script (installs ffmpeg, libsndfile1, .venv, and Python
-   packages):
+1. Run the setup script (installs ffmpeg, libsndfile1, .venv, CPU-only PyTorch,
+   CPU-only TorchCodec, and Python packages):
      chmod +x setup.sh
      ./setup.sh
 
 2. Activate the virtual environment whenever running manually:
      source .venv/bin/activate
 
-git clone https://github.com/Vishnuat/Auto-Dubber.git && cd Auto-Dubber && python3 -m venv .venv && source .venv/bin/activate && pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu && pip install --no-cache-dir -r requirements.txt
+For a manual CPU-only Linux installation, use these commands instead of the
+setup script:
+     python3 -m venv .venv
+     source .venv/bin/activate
+     pip install --no-cache-dir --upgrade pip
+     pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+     pip install --no-cache-dir -r requirements.txt
+     pip uninstall -y torchcodec
+     pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu torchcodec
+
+Input downloads are limited to 512 MB by default, and the pipeline refuses to
+start when less than 2 GB of free disk space is available. Set
+AUTO_DUBBER_MAX_INPUT_MB or AUTO_DUBBER_MIN_FREE_MB to change these limits.
 
 DETAILED USAGE GUIDE
 --------------------
@@ -111,8 +127,8 @@ DETAILED USAGE GUIDE
 
 4. Stopping & Cleanup:
    - Press Ctrl + C in the terminal anytime to stop the process cleanly.
-   - Temporary files are stored inside work_dir/ and automatically refreshed
-     on the next run.
+   - Each run uses a new work_dir/run_* folder. Existing work_dir files are
+     preserved and are not automatically deleted.
 
 LICENSE
 -------

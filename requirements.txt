@@ -1,6 +1,7 @@
 six
-coqui-tts[codec]
-transformers==5.0.0
+coqui-tts
+transformers==4.57.6
+huggingface-hub==0.36.2
 edge-tts
 faster-whisper
 demucs

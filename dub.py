@@ -15,10 +15,17 @@ from config import (
     DEFAULT_QUALITY_MODE,
     DEFAULT_VOICE_MODE,
     LANGUAGES,
-    REF_CLIPS_DIR,
-    TTS_CLIPS_DIR,
     VOICE_MODES,
     WORK_DIR,
+)
+from file_safety import (
+    MAX_INPUT_BYTES,
+    MIN_FREE_BYTES,
+    InsufficientDiskSpaceError,
+    MediaTooLargeError,
+    ensure_disk_capacity,
+    safe_media_filename,
+    stream_response_to_file,
 )
 from mixer import mix_dubbed_audio
 from separator import separate_vocals
@@ -51,20 +58,15 @@ def _download_from_link(url: str, dest_dir: Path, max_retries: int = 3, base_del
     raw_name = Path(parsed.path).name or "input_audio"
     if "." not in raw_name:
         raw_name = f"{raw_name}.mp3"
-    out_path = dest_dir / raw_name
+    out_path = dest_dir / safe_media_filename(raw_name, "input_audio.mp3")
 
     last_err = None
     for attempt in range(1, max_retries + 1):
         try:
-            with requests.get(url, stream=True, timeout=300) as r:
-                r.raise_for_status()
-                with open(out_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
-            if out_path.exists() and out_path.stat().st_size > 0:
-                return out_path
-            raise RuntimeError("Downloaded file is empty.")
+            with requests.get(url, stream=True, timeout=(10, 120)) as r:
+                return stream_response_to_file(r, out_path)
+        except (MediaTooLargeError, InsufficientDiskSpaceError):
+            raise
         except Exception as exc:
             last_err = exc
             if attempt < max_retries:
@@ -252,6 +254,20 @@ def _resolve_cli_inputs(args: argparse.Namespace) -> tuple[str | None, str, str,
     return None, a1, args.arg2.strip(), args.arg3.strip() if args.arg3 else None
 
 
+def _create_run_workspace(work_root: str | Path) -> tuple[Path, Path, Path, Path, Path]:
+    """Create isolated run folders without removing files from previous runs."""
+    root = Path(work_root)
+    ensure_disk_capacity(root, reserve_bytes=MIN_FREE_BYTES)
+    run_dir = root / f"run_{time.time_ns()}"
+    input_dir = run_dir / "input"
+    stems_dir = run_dir / "stems"
+    ref_clips_dir = run_dir / "ref_clips"
+    tts_clips_dir = run_dir / "tts_clips"
+    for directory in (input_dir, stems_dir, ref_clips_dir, tts_clips_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    return run_dir, input_dir, stems_dir, ref_clips_dir, tts_clips_dir
+
+
 def main() -> None:
     args = parse_args()
     audio_source, bot_token, user_id, lang_id = _resolve_cli_inputs(args)
@@ -261,11 +277,7 @@ def main() -> None:
     voice_cfg = _prompt_voice_mode(silent)
     quality_cfg = _prompt_quality_mode(silent)
 
-    if WORK_DIR.exists():
-        shutil.rmtree(WORK_DIR)
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    REF_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
-    TTS_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+    run_dir, input_dir, stems_dir, ref_clips_dir, tts_clips_dir = _create_run_workspace(WORK_DIR)
 
     tg = TelegramBotClient(bot_token=bot_token, user_id=user_id)
     profiler = StageProfiler()
@@ -274,22 +286,27 @@ def main() -> None:
         print(f"\nDownloading audio from link: {audio_source}")
         tg.send_status(f"Downloading audio for dubbing -> {lang_cfg['name']}...")
         if audio_source.startswith(("http://", "https://")):
-            input_file = profiler.run_stage("0. Download Audio Link", _download_from_link, audio_source, WORK_DIR / "input")
+            input_file = profiler.run_stage("0. Download Audio Link", _download_from_link, audio_source, input_dir)
         else:
             src_local = Path(audio_source)
-            input_file = WORK_DIR / "input" / src_local.name
-            input_file.parent.mkdir(parents=True, exist_ok=True)
+            input_file = input_dir / safe_media_filename(src_local.name, "input_media")
+            ensure_disk_capacity(
+                input_dir,
+                expected_bytes=src_local.stat().st_size,
+                max_bytes=MAX_INPUT_BYTES,
+                reserve_bytes=MIN_FREE_BYTES,
+            )
             shutil.copy2(src_local, input_file)
     else:
         print(f"\nWaiting for input audio/video on Telegram for user {user_id}...")
         tg.send_status(f"Ready for dubbing -> {lang_cfg['name']}. Send an audio or video file.")
-        input_file = tg.wait_for_user_media(WORK_DIR / "input")
+        input_file = tg.wait_for_user_media(input_dir)
 
     print(f"Input ready: {input_file.name}")
     tg.send_status(f"Starting dubbing pipeline for '{input_file.name}'...")
 
     probe_info = profiler.run_stage("1. Audio Probe", probe_audio, input_file)
-    stems = profiler.run_stage("2. Vocal Separation (Demucs)", separate_vocals, input_file, WORK_DIR / "stems")
+    stems = profiler.run_stage("2. Vocal Separation (Demucs)", separate_vocals, input_file, stems_dir)
 
     segments = profiler.run_stage("3. Speech Transcription", transcribe_audio, stems["vocals"])
     if not segments:
@@ -300,7 +317,7 @@ def main() -> None:
         assign_speakers_and_refs,
         vocals_path=stems["vocals"],
         segments=segments,
-        ref_clips_dir=REF_CLIPS_DIR,
+        ref_clips_dir=ref_clips_dir,
     )
 
     segments = profiler.run_stage(
@@ -311,6 +328,10 @@ def main() -> None:
     )
 
     strict_clone = voice_cfg["key"] == "clone_only"
+    edge_voice_map = {
+        "male": lang_cfg["edge_male"],
+        "female": lang_cfg["edge_female"],
+    }
     cloner = VoiceClonerEngine()
     segments = profiler.run_stage(
         "6. Voice Cloning (XTTS-v2)",
@@ -318,12 +339,14 @@ def main() -> None:
         segments=segments,
         ref_map=ref_map,
         lang_code=lang_cfg["code"],
-        output_dir=TTS_CLIPS_DIR,
+        output_dir=tts_clips_dir,
         strict_clone=strict_clone,
+        edge_voice_map=edge_voice_map,
+        edge_only=voice_cfg["key"] == "edge_fast",
     )
 
     out_ext = probe_info.get("ext") or "m4a"
-    final_output = WORK_DIR / f"{input_file.stem}_dubbed_{lang_cfg['code']}.{out_ext}"
+    final_output = run_dir / f"{input_file.stem}_dubbed_{lang_cfg['code']}.{out_ext}"
 
     profiler.run_stage(
         "7. Ambience & Dialogue Mixing",

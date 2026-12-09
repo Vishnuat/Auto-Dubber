@@ -1,6 +1,12 @@
 from pathlib import Path
 import time
 import requests
+from file_safety import (
+    InsufficientDiskSpaceError,
+    MediaTooLargeError,
+    safe_media_filename,
+    stream_response_to_file,
+)
 
 
 class TelegramBotClient:
@@ -11,6 +17,10 @@ class TelegramBotClient:
         self.user_id = int(user_id)
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
         self.file_url = f"https://api.telegram.org/file/bot{self.bot_token}"
+
+    def _safe_error(self, exc: Exception) -> str:
+        message = str(exc)
+        return message.replace(self.bot_token, "[REDACTED]") if self.bot_token else message
 
     def _api_call(
         self,
@@ -42,15 +52,16 @@ class TelegramBotClient:
                 last_err = exc
                 if attempt < max_retries:
                     wait_sec = base_delay * attempt
-                    print(f"  [Telegram:{method}] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({exc})")
+                    print(f"  [Telegram:{method}] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({self._safe_error(exc)})")
                     time.sleep(wait_sec)
 
-        raise RuntimeError(f"Telegram API '{method}' failed after {max_retries} attempts: {last_err}")
+        raise RuntimeError(f"Telegram API '{method}' failed after {max_retries} attempts: {self._safe_error(last_err)}")
 
     def _download_file_with_retry(
         self,
         remote_path: str,
         local_path: Path,
+        expected_bytes: int = 0,
         max_retries: int = 3,
         base_delay: float = 4.0,
     ) -> None:
@@ -59,21 +70,19 @@ class TelegramBotClient:
 
         for attempt in range(1, max_retries + 1):
             try:
-                with requests.get(url, stream=True, timeout=300) as r:
-                    r.raise_for_status()
-                    with open(local_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=65536):
-                            if chunk:
-                                f.write(chunk)
+                with requests.get(url, stream=True, timeout=(10, 120)) as r:
+                    stream_response_to_file(r, local_path, expected_bytes=expected_bytes)
                 return
+            except (MediaTooLargeError, InsufficientDiskSpaceError):
+                raise
             except Exception as exc:
                 last_err = exc
                 if attempt < max_retries:
                     wait_sec = base_delay * attempt
-                    print(f"  [Telegram:Download] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({exc})")
+                    print(f"  [Telegram:Download] Retry {attempt}/{max_retries - 1} in {wait_sec:.1f}s ({self._safe_error(exc)})")
                     time.sleep(wait_sec)
 
-        raise RuntimeError(f"File download failed after {max_retries} attempts: {last_err}")
+        raise RuntimeError(f"File download failed after {max_retries} attempts: {self._safe_error(last_err)}")
 
     def wait_for_user_media(self, download_dir: str | Path, poll_interval: int = 3) -> Path:
         """Poll updates until the authorized user sends an audio, voice, document, or video file."""
@@ -124,11 +133,16 @@ class TelegramBotClient:
                 if media_obj and media_obj.get("file_id"):
                     file_info = self._api_call("getFile", {"file_id": media_obj["file_id"]})
                     remote_path = file_info["file_path"]
+                    filename = safe_media_filename(filename, "input_media")
                     if not Path(filename).suffix and Path(remote_path).suffix:
-                        filename = f"{filename}{Path(remote_path).suffix}"
+                        filename = safe_media_filename(f"{filename}{Path(remote_path).suffix}", "input_media")
 
                     local_path = out_dir / filename
-                    self._download_file_with_retry(remote_path, local_path)
+                    self._download_file_with_retry(
+                        remote_path,
+                        local_path,
+                        expected_bytes=int(media_obj.get("file_size") or 0),
+                    )
                     return local_path
 
             time.sleep(poll_interval)

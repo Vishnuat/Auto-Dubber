@@ -20,7 +20,15 @@ python3 -m venv .venv
 source .venv/bin/activate
 
 echo "Upgrading pip and installing Python dependencies..."
-pip install --upgrade pip
-pip install -r requirements.txt
+pip install --no-cache-dir --upgrade pip
+
+echo "Installing CPU-only PyTorch and torchaudio..."
+pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+
+pip install --no-cache-dir -r requirements.txt
+
+echo "Installing CPU-only TorchCodec wheel..."
+pip uninstall -y torchcodec || true
+pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu torchcodec
 
 echo "Setup complete! Activate with: source .venv/bin/activate"
