@@ -54,7 +54,9 @@ class VoiceClonerEngine:
             filters.append(f"atempo={tempo:.3f}")
         if abs(pitch_factor - 1.0) > 0.01:
             filters.append(f"asetrate=22050*{pitch_factor:.4f},aresample=22050")
-        filters.append("afade=t=in:d=0.025,afade=t=out:d=0.035")
+        # afade=t=out defaults to t=0 when no start time is given, muting almost the whole clip.
+        # Reverse + fade-in + reverse applies the short fade safely at the clip's end.
+        filters.append("afade=t=in:d=0.025,areverse,afade=t=in:d=0.035,areverse")
 
         cmd = [
             "ffmpeg",
