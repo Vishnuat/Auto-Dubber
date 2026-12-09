@@ -55,6 +55,8 @@ INSTALLATION
 2. Activate the virtual environment whenever running manually:
      source .venv/bin/activate
 
+   git clone https://github.com/Vishnuat/Auto-Dubber.git && cd Auto-Dubber && python3 -m venv .venv && source .venv/bin/activate && pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu && pip install --no-cache-dir -r requirements.txt
+
 DETAILED USAGE GUIDE
 --------------------
 1. Command Syntax:
