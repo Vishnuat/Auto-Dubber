@@ -1,13 +1,56 @@
 import math
 import subprocess
+import sys
+import types
 from pathlib import Path
 import numpy as np
 import soundfile as sf
+import torch
+import torchaudio
 
 try:
     from TTS.api import TTS as CoquiTTS
 except Exception:
     CoquiTTS = None
+
+
+def _install_soundfile_torchaudio_fallback() -> None:
+    """Load audio via soundfile so torchaudio.load avoids broken torchcodec libraries."""
+    if getattr(torchaudio.load, "_soundfile_fallback_installed", False):
+        return
+
+    # Prevent optional torchcodec import errors if touched during backend lookup
+    if "torchcodec" not in sys.modules:
+        dummy_codec = types.ModuleType("torchcodec")
+        dummy_decoders = types.ModuleType("torchcodec.decoders")
+        dummy_decoders.AudioDecoder = None
+        dummy_codec.decoders = dummy_decoders
+        sys.modules["torchcodec"] = dummy_codec
+        sys.modules["torchcodec.decoders"] = dummy_decoders
+
+    orig_load = torchaudio.load
+
+    def _soundfile_load(uri, *args, **kwargs):
+        if isinstance(uri, (str, Path)):
+            path_obj = Path(uri)
+            if path_obj.exists():
+                data, sample_rate = sf.read(str(path_obj), dtype="float32", always_2d=True)
+                # soundfile returns (frames, channels); torchaudio expects (channels, frames)
+                tensor = torch.from_numpy(np.ascontiguousarray(data.T))
+                frame_offset = int(kwargs.get("frame_offset", args[0] if len(args) > 0 else 0) or 0)
+                num_frames = int(kwargs.get("num_frames", args[1] if len(args) > 1 else -1) or -1)
+                if frame_offset > 0:
+                    tensor = tensor[:, frame_offset:]
+                if num_frames >= 0:
+                    tensor = tensor[:, :num_frames]
+                return tensor, int(sample_rate)
+        return orig_load(uri, *args, **kwargs)
+
+    _soundfile_load._soundfile_fallback_installed = True
+    torchaudio.load = _soundfile_load
+
+
+_install_soundfile_torchaudio_fallback()
 
 
 class VoiceClonerEngine:
@@ -21,6 +64,7 @@ class VoiceClonerEngine:
         if CoquiTTS is None:
             raise RuntimeError("Coqui TTS is not installed. Ensure 'six' and 'coqui-tts[codec]' are installed.")
         if self._tts is None:
+            _install_soundfile_torchaudio_fallback()
             self._tts = CoquiTTS(model_name=self.model_name, progress_bar=False).to("cpu")
         return self._tts
 
@@ -80,6 +124,7 @@ class VoiceClonerEngine:
         strict_clone: bool = False,
     ) -> list[dict]:
         """Generate cloned speech for every dialogue segment."""
+        _install_soundfile_torchaudio_fallback()
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         temp_dir = out_root / "_raw_clone"
