@@ -39,14 +39,19 @@ def _translate_with_retry(
     raise RuntimeError(f"Translation failed after {max_retries} attempts: {last_err}")
 
 
-def translate_segments(segments: list[dict], target_lang_code: str) -> list[dict]:
-    """Translate transcribed segments with delayed retry and punctuation preservation."""
+def translate_segments(
+    segments: list[dict],
+    target_lang_code: str,
+    request_delay: float = 1.2,
+) -> list[dict]:
+    """Translate transcribed segments with per-request delay, retry backoff, and punctuation preservation."""
     if target_lang_code == "auto":
         for seg in segments:
             seg["translated_text"] = seg["text"]
         return segments
 
     translator = GoogleTranslator(source="auto", target=target_lang_code)
+    has_translated_before = False
 
     for seg in segments:
         src_text = (seg.get("text") or "").strip()
@@ -54,11 +59,16 @@ def translate_segments(segments: list[dict], target_lang_code: str) -> list[dict
             seg["translated_text"] = ""
             continue
 
+        if request_delay > 0 and has_translated_before:
+            time.sleep(request_delay)
+
         try:
             translated = _translate_with_retry(translator, src_text, max_retries=3, base_delay=3.0)
             seg["translated_text"] = _preserve_ending_punctuation(src_text, translated)
         except Exception as exc:
             print(f"  [Translator] Fallback to source text on segment {seg.get('id')}: {exc}")
             seg["translated_text"] = src_text
+        finally:
+            has_translated_before = True
 
     return segments
